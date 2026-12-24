@@ -217,8 +217,64 @@ def test_desktop_processes_are_only_ultrons_app_and_not_this_launcher(monkeypatc
     monkeypatch.setattr(
         psutil,
         "process_iter",
-        lambda attrs: [tray, this_launcher, other_app, no_cmdline, unreadable_cmdline],
+        lambda attrs, ad_value=None: [
+            tray,
+            this_launcher,
+            other_app,
+            no_cmdline,
+            unreadable_cmdline,
+        ],
     )
+    assert launcher.desktop_processes() == [tray]
+
+
+def test_desktop_processes_asks_psutil_for_ad_value(monkeypatch):
+    """process_iter must pass ad_value so unreadable processes don't abort iteration."""
+    import psutil
+
+    seen = {}
+
+    def fake_process_iter(attrs, ad_value=None):
+        seen["attrs"] = attrs
+        seen["ad_value"] = ad_value
+        return []
+
+    monkeypatch.setattr(psutil, "process_iter", fake_process_iter)
+    assert launcher.desktop_processes() == []
+    assert seen["ad_value"] == []
+    assert "cmdline" in seen["attrs"]
+
+
+def test_desktop_processes_survives_a_process_raising_oserror(monkeypatch):
+    """A process whose info access raises OSError (e.g. WinError 299) is skipped."""
+    import psutil
+
+    class BrokenProcess:
+        pid = 4242
+        info = {}
+
+        def __getattr__(self, name):
+            raise OSError(22, "Access is denied", None, 5)  # WinError 5/299 class
+
+    tray = FakeProcess(21, ["pythonw", "-m", "ultron.ultron_desktop", "--open"])
+    monkeypatch.setattr(
+        psutil,
+        "process_iter",
+        lambda attrs, ad_value=None: [BrokenProcess(), tray],
+    )
+    assert launcher.desktop_processes() == [tray]
+
+
+def test_desktop_processes_survives_process_iter_without_ad_value(monkeypatch):
+    """Older psutil without ad_value still works (TypeError fallback)."""
+    import psutil
+
+    tray = FakeProcess(22, ["pythonw", "-m", "ultron.ultron_desktop", "--open"])
+
+    def legacy_process_iter(attrs):
+        return [tray]
+
+    monkeypatch.setattr(psutil, "process_iter", legacy_process_iter)
     assert launcher.desktop_processes() == [tray]
 
 

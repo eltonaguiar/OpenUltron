@@ -161,12 +161,21 @@ def desktop_processes() -> list:
     import psutil
 
     found = []
-    for p in psutil.process_iter(["pid", "cmdline"]):
+    # ``ad_value=[]`` makes process_iter() yield an empty cmdline for processes
+    # whose command line Windows refuses to read (protected/elevated ones), and
+    # iterating with explicit error handling keeps a single unreadable process
+    # (e.g. OSError [WinError 299]) from aborting the whole launch.
+    try:
+        iterator = psutil.process_iter(["pid", "cmdline"], ad_value=[])
+    except TypeError:  # very old psutil without ad_value
+        iterator = psutil.process_iter(["pid", "cmdline"])
+    for p in iterator:
         try:
-            cmd = " ".join(p.info["cmdline"] or [])
-        except (psutil.Error, TypeError):
+            cmd = " ".join(p.info.get("cmdline") or [])
+            pid = p.pid
+        except (psutil.Error, OSError, TypeError, AttributeError):
             continue
-        if "ultron.ultron_desktop" in cmd and p.pid != os.getpid():
+        if "ultron.ultron_desktop" in cmd and pid != os.getpid():
             found.append(p)
     return found
 
