@@ -218,16 +218,23 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "get_weather",
-            "description": "Live current weather and today/tomorrow forecast for a city or place.",
+            "description": (
+                "Live current weather and today/tomorrow forecast for a city or place. "
+                "Omit location to use the user's local weather zone."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "location": {
                         "type": "string",
-                        "description": "City or place name, e.g. Hyderabad",
+                        "description": (
+                            "City or place name, e.g. Hyderabad. Omit to use the user's "
+                            "local weather zone (ULTRON_HOME_CITY, IP geolocation, or "
+                            "the OS time zone)."
+                        ),
                     }
                 },
-                "required": ["location"],
+                "required": [],
             },
         },
     },
@@ -372,46 +379,276 @@ _WMO = {
 }
 
 
+# A normal browser User-Agent: some weather sites refuse the default httpx one.
+_WEATHER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+# Known AccuWeather forecast pages (optional source; the page often answers 403).
+_ACCUWEATHER_URLS = {
+    "toronto": "https://www.accuweather.com/en/ca/toronto/m5h/weather-forecast/55488",
+}
+# Representative city for the OS time zone, when no city is configured and IP
+# geolocation is unavailable. Windows zone names (and IANA names) are accepted.
+_TZ_CITY = {
+    "Eastern Standard Time": "New York",
+    "Central Standard Time": "Chicago",
+    "Mountain Standard Time": "Denver",
+    "Pacific Standard Time": "Los Angeles",
+    "Atlantic Standard Time": "Halifax",
+    "Newfoundland Standard Time": "St. John's",
+    "GMT Standard Time": "London",
+    "Romance Standard Time": "Paris",
+    "Central European Standard Time": "Berlin",
+    "Central Europe Standard Time": "Berlin",
+    "India Standard Time": "New Delhi",
+    "Tokyo Standard Time": "Tokyo",
+    "China Standard Time": "Shanghai",
+    "Singapore Standard Time": "Singapore",
+    "AUS Eastern Standard Time": "Sydney",
+    "E. South America Standard Time": "Sao Paulo",
+    "America/Toronto": "Toronto",
+    "America/Vancouver": "Vancouver",
+    "America/Montreal": "Montreal",
+    "America/New_York": "New York",
+    "America/Chicago": "Chicago",
+    "America/Denver": "Denver",
+    "America/Los_Angeles": "Los Angeles",
+    "Europe/London": "London",
+    "Europe/Paris": "Paris",
+    "Europe/Berlin": "Berlin",
+    "Asia/Kolkata": "New Delhi",
+    "Asia/Tokyo": "Tokyo",
+    "Asia/Shanghai": "Shanghai",
+    "Asia/Singapore": "Singapore",
+    "Australia/Sydney": "Sydney",
+}
+
+
+def _pick_best_geocode(geo: dict[str, Any], query: str) -> dict[str, Any] | None:
+    """Pick the city the user most likely means from Open-Meteo geocoding.
+
+    Exact name matches win, then populated places (PPL*), then the largest
+    population: "Toronto" resolves to Ontario, Canada (2.79M) not Ohio (4.9k).
+    """
+    results = [r for r in (geo.get("results") or []) if isinstance(r, dict)]
+    if not results:
+        return None
+    wanted = (query or "").strip().lower()
+
+    def score(r: dict[str, Any]) -> tuple[int, int, int]:
+        name = str(r.get("name", "")).strip().lower()
+        exact = 1 if name == wanted else 0
+        feature = str(r.get("feature_code", "") or "")
+        place = 1 if feature.startswith("PPL") else 0
+        try:
+            pop = int(r.get("population") or 0)
+        except (TypeError, ValueError):
+            pop = 0
+        return (exact, place, pop)
+
+    return max(results, key=score)
+
+
+def _local_weather_city() -> str:
+    """The user's local weather zone: ULTRON_HOME_CITY, IP geolocation, OS timezone."""
+    env_city = os.environ.get("ULTRON_HOME_CITY", "").strip()
+    if env_city:
+        return env_city
+    # IP geolocation services (several; any one may rate-limit or block).
+    for url, params in (
+        ("https://ipwho.is/", None),
+        ("http://ip-api.com/json", None),
+        ("https://ipinfo.io/json", {"Accept": "application/json"}),
+        ("https://ipapi.co/json/", None),
+    ):
+        try:
+            r = httpx.get(
+                url, headers={"User-Agent": _WEATHER_UA}, params=params, timeout=5
+            )
+            if r.status_code >= 400:
+                continue
+            data = r.json()
+            if isinstance(data, dict):
+                city = str(data.get("city") or "").strip()
+                if city:
+                    return city
+        except Exception:
+            continue
+    # OS time zone (Windows registry name first, then TZ / IANA name)
+    names: list[str] = []
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\TimeZoneInformation",
+        ) as key:
+            for value_name in ("TimeZoneKeyName",):
+                try:
+                    val, _ = winreg.QueryValueEx(key, value_name)
+                    if val:
+                        names.append(str(val))
+                except OSError:
+                    pass
+    except Exception:
+        pass
+    if os.environ.get("TZ"):
+        names.append(os.environ["TZ"].strip())
+    try:
+        from datetime import datetime
+
+        tz = datetime.now().astimezone().tzinfo
+        key = getattr(tz, "key", None) if tz is not None else None
+        if key:
+            names.append(str(key))
+    except Exception:
+        pass
+    for name in names:
+        if name in _TZ_CITY:
+            return _TZ_CITY[name]
+    return ""
+
+
+def _parse_accuweather_weather(html_text: str) -> dict[str, Any] | None:
+    """Pull current temperature and RealFeel out of an AccuWeather page.
+
+    The site embeds JSON like ``{"temp":10,"realfeel":5,...}`` in its page
+    data. Returns None when nothing recognisable is found.
+    """
+    import re
+
+    text = html_text or ""
+    temp = None
+    feels = None
+    m = re.search(r'"temp"\s*:\s*(-?\d+(?:\.\d+)?)', text)
+    if m:
+        temp = float(m.group(1))
+    m = re.search(r'"(?:realfeel|realFeel|realFeelTemp)"\s*:\s*(-?\d+(?:\.\d+)?)', text)
+    if m:
+        feels = float(m.group(1))
+    if temp is None and feels is None:
+        return None
+    return {"temp_c": temp, "feels_like_c": feels}
+
+
+def _accuweather_weather(location: str) -> dict[str, Any] | None:
+    """Best-effort AccuWeather scrape (403s from plain HTTP today -> None)."""
+    url = os.environ.get("ULTRON_ACCUWEATHER_URL", "").strip() or (
+        _ACCUWEATHER_URLS.get((location or "").strip().lower(), "")
+    )
+    if not url:
+        return None
+    try:
+        r = httpx.get(
+            url,
+            headers={
+                "User-Agent": _WEATHER_UA,
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+            timeout=10,
+            follow_redirects=True,
+        )
+        if r.status_code >= 400:
+            return None
+        parsed = _parse_accuweather_weather(r.text)
+        if parsed:
+            parsed["url"] = url
+        return parsed
+    except Exception:
+        return None
+
+
 def get_weather(location: str) -> dict[str, Any]:
+    """Current weather and today/tomorrow forecast.
+
+    If `location` is empty, uses the user's local weather zone (ULTRON_HOME_CITY,
+    then IP geolocation, then the OS time zone).
+    """
     location = str(location or "").strip()[:100]
+    local_zone = False
     if not location:
-        return {"error": "No location given"}
-    geo = httpx.get(
-        "https://geocoding-api.open-meteo.com/v1/search",
-        params={"name": location, "count": 1, "language": "en"},
-        timeout=15,
-    ).json()
-    if not geo.get("results"):
+        local_zone = True
+        location = _local_weather_city()
+        if not location:
+            return {
+                "error": "No location given and I could not find your local city. "
+                "Say the city, or set ULTRON_HOME_CITY in cloud-keys.env."
+            }
+    try:
+        geo = httpx.get(
+            "https://geocoding-api.open-meteo.com/v1/search",
+            params={"name": location, "count": 10, "language": "en"},
+            timeout=15,
+        ).json()
+    except Exception as exc:
+        return {"error": f"Weather lookup failed for {location}: {exc}"}
+    place = _pick_best_geocode(geo, location)
+    if place is None:
         return {"error": f"Place not found: {location}"}
-    place = geo["results"][0]
-    wx = httpx.get(
-        "https://api.open-meteo.com/v1/forecast",
-        params={
-            "latitude": place["latitude"],
-            "longitude": place["longitude"],
-            "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m",
-            "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code",
-            "timezone": "auto",
-            "forecast_days": 2,
-        },
-        timeout=15,
-    ).json()
-    cur, day = wx.get("current", {}), wx.get("daily", {})
+    place_name = (
+        f"{place.get('name')}, {place.get('admin1', '')}, {place.get('country', '')}"
+    ).replace(", ,", ",").strip(", ")
+    try:
+        wx = httpx.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": place["latitude"],
+                "longitude": place["longitude"],
+                "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m",
+                "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code",
+                "timezone": "auto",
+                "forecast_days": 2,
+            },
+            timeout=15,
+        ).json()
+    except Exception as exc:
+        return {"error": f"Weather forecast lookup failed for {place_name}: {exc}"}
+    cur, day = wx.get("current") or {}, wx.get("daily") or {}
+    observed_at = cur.get("time") or (wx.get("current_weather") or {}).get("time")
+    temp_c = cur.get("temperature_2m")
+    feels_c = cur.get("apparent_temperature")
+    humidity = cur.get("relative_humidity_2m")
+    wind_kmh = cur.get("wind_speed_10m")
+    weather_code = cur.get("weather_code")
+    # Older/current_weather payloads use different field names.
+    old = wx.get("current_weather") or {}
+    if temp_c is None:
+        temp_c = old.get("temperature")
+    if wind_kmh is None:
+        wind_kmh = old.get("windspeed")
+    if weather_code is None:
+        weather_code = old.get("weathercode")
+    source = "open-meteo"
+    # Optional AccuWeather source (best effort; falls back to Open-Meteo on 403).
+    if os.environ.get("ULTRON_WEATHER_SOURCE", "").strip().lower() == "accuweather":
+        accu = _accuweather_weather(str(place.get("name") or location))
+        if accu and accu.get("temp_c") is not None:
+            temp_c = accu["temp_c"]
+            feels_c = (
+                accu.get("feels_like_c")
+                if accu.get("feels_like_c") is not None
+                else feels_c
+            )
+            source = "accuweather"
     return {
-        "place": f"{place.get('name')}, {place.get('admin1', '')}, {place.get('country', '')}".replace(
-            ", ,", ","
-        ),
+        "place": place_name,
+        "local_zone": local_zone,
+        "source": source,
+        "units": "celsius",
+        "observed_at": observed_at,
         "now": {
-            "temp_c": cur.get("temperature_2m"),
-            "feels_like_c": cur.get("apparent_temperature"),
-            "humidity_pct": cur.get("relative_humidity_2m"),
-            "wind_kmh": cur.get("wind_speed_10m"),
-            "sky": _WMO.get(cur.get("weather_code"), "unknown"),
+            "temp_c": temp_c,
+            "feels_like_c": feels_c,
+            "humidity_pct": humidity,
+            "wind_kmh": wind_kmh,
+            "sky": _WMO.get(weather_code, "unknown"),
         },
         "today": {
             "max_c": (day.get("temperature_2m_max") or [None])[0],
             "min_c": (day.get("temperature_2m_min") or [None])[0],
             "rain_chance_pct": (day.get("precipitation_probability_max") or [None])[0],
+            "sky": _WMO.get((day.get("weather_code") or [None])[0], "unknown"),
         },
         "tomorrow": {
             "max_c": (day.get("temperature_2m_max") or [None, None])[1],
